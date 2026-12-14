@@ -34,6 +34,10 @@ class Pi0Config(_model.BaseModelConfig):
 
     pytorch_compile_mode: str | None = "max-autotune"
 
+    # Training-only camera exposure and saturation augmentation on top of upstream openpi's; see
+    # model.LIGHTING_EXPOSURE_STOPS and model.LIGHTING_SATURATION. False keeps the augmentation identical to upstream.
+    lighting_augmentation: bool = False
+
     def __post_init__(self):
         if self.max_token_len is None:
             object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)

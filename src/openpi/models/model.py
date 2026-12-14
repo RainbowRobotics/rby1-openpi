@@ -141,6 +141,47 @@ class Observation(Generic[ArrayT]):
 Actions = at.Float[ArrayT, "*b ah ad"]
 
 
+# Training-only lighting augmentation (Pi0Config.lighting_augmentation). augmax 0.4.1's ColorJitter never applies
+# its saturation term, and its brightness term lifts blacks instead of clipping highlights, so neither covers
+# over-exposed or washed-out cameras. Each camera draws its own exposure and saturation, as with independent
+# auto-exposure.
+LIGHTING_EXPOSURE_STOPS = 0.5
+LIGHTING_SATURATION = 0.2
+# Approximate sRGB gamma used to move images to linear light for exposure augmentation.
+_EXPOSURE_GAMMA = 2.2
+# Folded into the preprocessing rng so lighting draws leave the augmax chain's draws unchanged.
+_LIGHTING_RNG_TAG = 0x45585053
+
+
+def apply_exposure(image: at.Array, ev: at.Array) -> at.Array:
+    """Scale [0, 1] NHWC images by 2**ev stops in linear light and clip like a saturating sensor."""
+    linear = jnp.clip(image, 0.0, 1.0) ** _EXPOSURE_GAMMA
+    linear = linear * (2.0**ev)[:, None, None, None]
+    return jnp.clip(linear, 0.0, 1.0) ** (1.0 / _EXPOSURE_GAMMA)
+
+
+def apply_saturation(image: at.Array, factor: at.Array) -> at.Array:
+    """Scale the HSV saturation of [0, 1] NHWC images by factor, clipped to 1, keeping hue and value."""
+    value = jnp.max(image, axis=-1, keepdims=True)
+    value_range = value - jnp.min(image, axis=-1, keepdims=True)
+    factor = factor[:, None, None, None]
+    # Saturation is value_range / value, so a factor above value / value_range would push it past 1.
+    max_factor = jnp.where(value_range > 0, value / jnp.where(value_range > 0, value_range, 1.0), factor)
+    return value - (value - image) * jnp.minimum(factor, max_factor)
+
+
+def apply_lighting(rng: at.KeyArrayLike, image: at.Array) -> at.Array:
+    exposure_rng, saturation_rng = jax.random.split(rng)
+    batch_size = image.shape[0]
+    ev = jax.random.uniform(
+        exposure_rng, (batch_size,), minval=-LIGHTING_EXPOSURE_STOPS, maxval=LIGHTING_EXPOSURE_STOPS
+    )
+    factor = jax.random.uniform(
+        saturation_rng, (batch_size,), minval=1 - LIGHTING_SATURATION, maxval=1 + LIGHTING_SATURATION
+    )
+    return apply_saturation(apply_exposure(image, ev), factor)
+
+
 def preprocess_observation(
     rng: at.KeyArrayLike | None,
     observation: Observation,
@@ -148,6 +189,7 @@ def preprocess_observation(
     train: bool = False,
     image_keys: Sequence[str] = IMAGE_KEYS,
     image_resolution: tuple[int, int] = IMAGE_RESOLUTION,
+    lighting_augmentation: bool = False,
 ) -> Observation:
     """Preprocess the observations by performing image augmentations (if train=True), resizing (if necessary), and
     filling in a default image mask (if necessary).
@@ -159,7 +201,7 @@ def preprocess_observation(
     batch_shape = observation.state.shape[:-1]
 
     out_images = {}
-    for key in image_keys:
+    for index, key in enumerate(image_keys):
         image = observation.images[key]
         if image.shape[1:3] != image_resolution:
             logger.info(f"Resizing image {key} from {image.shape[1:3]} to {image_resolution}")
@@ -168,6 +210,9 @@ def preprocess_observation(
         if train:
             # Convert from [-1, 1] to [0, 1] for augmax.
             image = image / 2.0 + 0.5
+
+            if lighting_augmentation:
+                image = apply_lighting(jax.random.fold_in(jax.random.fold_in(rng, _LIGHTING_RNG_TAG), index), image)
 
             transforms = []
             if "wrist" not in key:

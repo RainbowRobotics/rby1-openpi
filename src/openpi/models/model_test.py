@@ -1,3 +1,5 @@
+import dataclasses
+
 from flax import nnx
 import jax
 import pytest
@@ -92,3 +94,36 @@ def test_model_restore():
 
     actions = model.sample_actions(key, obs, num_steps=10)
     assert actions.shape == (batch_size, model.action_horizon, model.action_dim)
+
+
+def _grey_observation(batch_size: int = 4) -> _model.Observation:
+    config = pi0_config.Pi0Config()
+    observation = config.fake_obs(batch_size)
+    images = {key: jax.numpy.zeros_like(image) for key, image in observation.images.items()}
+    return dataclasses.replace(observation, images=images)
+
+
+def test_lighting_augmentation_off_keeps_augmax_draws():
+    observation = _grey_observation()
+    rng = jax.random.key(0)
+    default = _model.preprocess_observation(rng, observation, train=True)
+    explicit_off = _model.preprocess_observation(rng, observation, train=True, lighting_augmentation=False)
+    for key in _model.IMAGE_KEYS:
+        assert jax.numpy.array_equal(default.images[key], explicit_off.images[key])
+
+
+def test_lighting_augmentation_changes_training_images_only():
+    observation = _grey_observation()
+    rng = jax.random.key(0)
+    off = _model.preprocess_observation(rng, observation, train=True)
+    on = _model.preprocess_observation(rng, observation, train=True, lighting_augmentation=True)
+    assert any(not jax.numpy.allclose(off.images[key], on.images[key]) for key in _model.IMAGE_KEYS)
+
+    inference = _model.preprocess_observation(None, observation, train=False, lighting_augmentation=True)
+    for key in _model.IMAGE_KEYS:
+        assert jax.numpy.array_equal(inference.images[key], observation.images[key])
+
+
+def test_lighting_augmentation_is_off_by_default():
+    assert not pi0_config.Pi0Config().lighting_augmentation
+    assert pi0_config.Pi0Config(lighting_augmentation=True).lighting_augmentation

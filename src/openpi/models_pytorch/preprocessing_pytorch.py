@@ -17,12 +17,44 @@ IMAGE_KEYS = (
 IMAGE_RESOLUTION = (224, 224)
 
 
+# Mirrors openpi.models.model's lighting augmentation; see the comment there.
+LIGHTING_EXPOSURE_STOPS = 0.5
+LIGHTING_SATURATION = 0.2
+# Approximate sRGB gamma used to move images to linear light for exposure augmentation.
+_EXPOSURE_GAMMA = 2.2
+
+
+def apply_exposure(image: torch.Tensor, ev: torch.Tensor) -> torch.Tensor:
+    """Scale [0, 1] NHWC images by 2**ev stops in linear light and clip like a saturating sensor."""
+    linear = image.clamp(0.0, 1.0) ** _EXPOSURE_GAMMA
+    linear = linear * torch.exp2(ev)[:, None, None, None]
+    return linear.clamp(0.0, 1.0) ** (1.0 / _EXPOSURE_GAMMA)
+
+
+def apply_saturation(image: torch.Tensor, factor: torch.Tensor) -> torch.Tensor:
+    """Scale the HSV saturation of [0, 1] NHWC images by factor, clipped to 1, keeping hue and value."""
+    value = image.amax(dim=-1, keepdim=True)
+    value_range = value - image.amin(dim=-1, keepdim=True)
+    factor = factor[:, None, None, None]
+    # Saturation is value_range / value, so a factor above value / value_range would push it past 1.
+    max_factor = torch.where(value_range > 0, value / torch.where(value_range > 0, value_range, 1.0), factor)
+    return value - (value - image) * torch.minimum(factor, max_factor)
+
+
+def apply_lighting(image: torch.Tensor) -> torch.Tensor:
+    batch_size = image.shape[0]
+    ev = (torch.rand(batch_size, device=image.device, dtype=image.dtype) * 2 - 1) * LIGHTING_EXPOSURE_STOPS
+    factor = 1 + (torch.rand(batch_size, device=image.device, dtype=image.dtype) * 2 - 1) * LIGHTING_SATURATION
+    return apply_saturation(apply_exposure(image, ev), factor)
+
+
 def preprocess_observation_pytorch(
     observation,
     *,
     train: bool = False,
     image_keys: Sequence[str] = IMAGE_KEYS,
     image_resolution: tuple[int, int] = IMAGE_RESOLUTION,
+    lighting_augmentation: bool = False,
 ):
     """Torch.compile-compatible version of preprocess_observation_pytorch with simplified type annotations.
 
@@ -52,6 +84,10 @@ def preprocess_observation_pytorch(
         if train:
             # Convert from [-1, 1] to [0, 1] for PyTorch augmentations
             image = image / 2.0 + 0.5
+
+            if lighting_augmentation:
+                # Each camera gets its own draws, as with independent auto-exposure.
+                image = apply_lighting(image)
 
             # Apply PyTorch-based augmentations
             if "wrist" not in key:
