@@ -49,6 +49,10 @@ class DataLoader(Protocol[T_co]):
     def __iter__(self) -> Iterator[T_co]:
         raise NotImplementedError("Subclasses of DataLoader should implement __iter__.")
 
+    def skip_batches(self, num_batches: int) -> None:
+        """Continue the data order after `num_batches` already-consumed batches."""
+        raise NotImplementedError("Subclasses of DataLoader should implement skip_batches.")
+
 
 class TransformedDataset(Dataset[T_co]):
     def __init__(self, dataset: Dataset, transforms: Sequence[_transforms.DataTransformFn]):
@@ -307,17 +311,19 @@ def create_torch_data_loader(
     # For JAX, divide by process count
     sampler = None
     if framework == "pytorch":
-        if torch.distributed.is_initialized():
-            sampler = torch.utils.data.distributed.DistributedSampler(
-                dataset,
-                num_replicas=torch.distributed.get_world_size(),
-                rank=torch.distributed.get_rank(),
-                shuffle=shuffle,
-                drop_last=True,
-            )
-            local_batch_size = batch_size // torch.distributed.get_world_size()
-        else:
-            local_batch_size = batch_size
+        # A single-replica DistributedSampler gives the same seed + epoch ordering without DDP,
+        # so a resumed run can continue the data order instead of restarting it.
+        distributed = torch.distributed.is_initialized()
+        world_size = torch.distributed.get_world_size() if distributed else 1
+        sampler = torch.utils.data.distributed.DistributedSampler(
+            dataset,
+            num_replicas=world_size,
+            rank=torch.distributed.get_rank() if distributed else 0,
+            shuffle=shuffle,
+            seed=seed,
+            drop_last=True,
+        )
+        local_batch_size = batch_size // world_size
     else:
         local_batch_size = batch_size // jax.process_count()
 
@@ -424,6 +430,11 @@ class TorchDataLoader:
                 jax.sharding.PartitionSpec("B"),
             )
         self._num_batches = num_batches
+        self._local_batch_size = local_batch_size
+        self._epoch = 0
+        self._distributed_sampler = None
+        if isinstance(sampler, torch.utils.data.distributed.DistributedSampler):
+            sampler = self._distributed_sampler = _ResumableSampler(sampler)
 
         mp_context = None
         if num_workers > 0:
@@ -449,9 +460,26 @@ class TorchDataLoader:
     def torch_loader(self) -> torch.utils.data.DataLoader:
         return self._data_loader
 
+    def skip_batches(self, num_batches: int) -> None:
+        """Continue the sampler order after `num_batches` already-consumed batches (used on resume).
+
+        Only supported with a DistributedSampler, whose order is fixed by seed and epoch. Assumes the
+        dataset, seed, batch size and world size match the run that consumed the batches.
+        """
+        if self._distributed_sampler is None:
+            raise ValueError("Resuming the data order requires a DistributedSampler.")
+        if num_batches < 0:
+            raise ValueError(f"num_batches must be non-negative, got {num_batches}.")
+        batches_per_epoch = len(self._distributed_sampler.base) // self._local_batch_size
+        self._epoch, offset = divmod(num_batches, batches_per_epoch)
+        self._distributed_sampler.skip = offset * self._local_batch_size
+
     def __iter__(self):
         num_items = 0
         while True:
+            if self._distributed_sampler is not None:
+                self._distributed_sampler.set_epoch(self._epoch)
+                self._epoch += 1
             data_iter = iter(self._data_loader)
             while True:
                 if self._num_batches is not None and num_items >= self._num_batches:
@@ -466,6 +494,25 @@ class TorchDataLoader:
                     yield jax.tree.map(lambda x: jax.make_array_from_process_local_data(self._sharding, x), batch)
                 else:
                     yield jax.tree.map(torch.as_tensor, batch)
+
+
+class _ResumableSampler(torch.utils.data.Sampler):
+    """Wrap a DistributedSampler so the next pass can start partway through its epoch."""
+
+    def __init__(self, base: torch.utils.data.distributed.DistributedSampler):
+        self.base = base
+        self.skip = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        self.base.set_epoch(epoch)
+
+    def __iter__(self):
+        indices = list(self.base)[self.skip :]
+        self.skip = 0
+        return iter(indices)
+
+    def __len__(self) -> int:
+        return len(self.base) - self.skip
 
 
 def _collate_fn(items):
@@ -534,6 +581,11 @@ class DataLoaderImpl(DataLoader):
 
     def data_config(self) -> _config.DataConfig:
         return self._data_config
+
+    def skip_batches(self, num_batches: int) -> None:
+        if not isinstance(self._data_loader, TorchDataLoader):
+            raise ValueError("Resuming the data order is only supported for the torch data loader.")
+        self._data_loader.skip_batches(num_batches)
 
     def __iter__(self):
         for batch in self._data_loader:

@@ -749,6 +749,7 @@ class SiglipVisionTransformer(nn.Module):
     def __init__(self, config: SiglipVisionConfig):
         super().__init__()
         self.config = config
+        self._openpi_training_compute_dtype = None
         embed_dim = config.hidden_size
 
         self.embeddings = SiglipVisionEmbeddings(config)
@@ -772,10 +773,18 @@ class SiglipVisionTransformer(nn.Module):
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
         )
 
-        hidden_states = self.embeddings(pixel_values, interpolate_pos_encoding=interpolate_pos_encoding)
-        # Convert to bfloat16 if the encoder uses bfloat16
-        if len(self.encoder.layers) > 0 and self.encoder.layers[0].self_attn.q_proj.weight.dtype == torch.bfloat16:
-            hidden_states = hidden_states.to(torch.bfloat16)
+        if self.training and self._openpi_training_compute_dtype is not None:
+            # JAX keeps patch/position embeddings in FP32, then casts the encoder input.
+            with torch.autocast(device_type=pixel_values.device.type, enabled=False):
+                hidden_states = self.embeddings(
+                    pixel_values.float(), interpolate_pos_encoding=interpolate_pos_encoding
+                )
+            hidden_states = hidden_states.to(self._openpi_training_compute_dtype)
+        else:
+            hidden_states = self.embeddings(pixel_values, interpolate_pos_encoding=interpolate_pos_encoding)
+            # Preserve the legacy inference path for selectively BF16 parameter storage.
+            if len(self.encoder.layers) > 0 and self.encoder.layers[0].self_attn.q_proj.weight.dtype == torch.bfloat16:
+                hidden_states = hidden_states.to(torch.bfloat16)
 
         encoder_outputs: BaseModelOutput = self.encoder(
             inputs_embeds=hidden_states,

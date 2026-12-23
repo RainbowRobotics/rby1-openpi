@@ -138,6 +138,50 @@ before training. This allows JAX to preallocate up to **90%** of the available G
 > - `--exp-name` specifies the experiment name.
 > - `--overwrite` replaces existing checkpoints if the same experiment name already exists.
 
+#### Train with PyTorch (optional)
+
+`scripts/train_pytorch.py` trains the same RBY1 config natively in PyTorch. Parameters, gradients, AdamW moments and the EMA stay in float32, while the transformer and vision compute runs in bfloat16 by default (`pytorch_training_precision`). LoRA, π₀-FAST, FSDP and `freeze_filter` are not supported.
+
+1. Apply the transformers patches (transformers 4.53.2). `--remove-destination` keeps the copy in the `uv` cache unpatched. Repeat this step after every pull that changes `transformers_replace`:
+
+   ```bash
+   cp -r --remove-destination src/openpi/models_pytorch/transformers_replace/* \
+     .venv/lib/python3.11/site-packages/transformers/
+   ```
+
+2. Convert the JAX base model with `--precision float32`. The trainer rejects bfloat16 conversions because their rounding cannot be undone. Redo float32 conversions made before this section was added: the converter used to round most weights to bfloat16 first. The first command downloads `pi05_base` and prints its local path:
+
+   ```bash
+   uv run python -c "from openpi.shared import download; print(download.maybe_download('gs://openpi-assets/checkpoints/pi05_base'))"
+
+   uv run examples/convert_jax_model_to_pytorch.py \
+     --config_name pi05_rby1_your_config_name \
+     --checkpoint_dir /path/to/pi05_base \
+     --output_path /path/to/pi05_base_pytorch_fp32 \
+     --precision float32
+   ```
+
+3. Start training on one or more GPUs. `batch_size` is the total over all GPUs and must be divisible by their number:
+
+   ```bash
+   uv run torchrun --standalone --nnodes=1 --nproc_per_node=<num_gpus> \
+     scripts/train_pytorch.py pi05_rby1_your_config_name \
+     --exp-name=my_experiment \
+     --pytorch-weight-path=/path/to/pi05_base_pytorch_fp32
+   ```
+
+An existing experiment directory needs an explicit `--resume` or `--overwrite`. Resuming restores the weights, optimizer, EMA, random states and data order; keep the same dataset, seed, batch size and number of GPUs.
+
+EMA is on by default (`ema_decay=0.99`; disable it with `--ema-decay None`). With several GPUs, each GPU stores and updates only its own slice of the EMA (sharded EMA), which leaves more memory for the batch. The slices are gathered on the CPU when a checkpoint is saved:
+
+| File | Contents |
+|---|---|
+| `model.safetensors` | EMA weights, used for inference (current weights if EMA is off) |
+| `training_model.safetensors` | Current training weights, used to resume (only with EMA) |
+| `ema.pt`, `optimizer.pt`, `rng.pt` | EMA, optimizer and random states, used to resume |
+
+Only the four most recent checkpoints and every step divisible by `keep_period` (default 5000) are kept; older ones are deleted after each save.
+
 ---
 
 ### Training outputs

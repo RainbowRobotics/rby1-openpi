@@ -1,5 +1,6 @@
 import logging
 import math
+from typing import Literal
 
 import torch
 from torch import Tensor
@@ -124,11 +125,30 @@ class PI0Pytorch(nn.Module):
         except ImportError:
             raise ValueError(msg) from None
 
+    def set_training_compute_dtype(self, dtype: Literal["bfloat16", "float32"]):
+        """Set transformer/vision training compute dtype while retaining FP32 master parameters."""
+        non_fp32_params = [
+            name
+            for name, param in self.named_parameters()
+            if param.requires_grad and param.is_floating_point() and param.dtype != torch.float32
+        ]
+        if non_fp32_params:
+            raise ValueError(
+                "Training compute dtype requires FP32 trainable parameters; construct and load the model with "
+                "dtype='float32' first. BF16/F16 checkpoints cannot recover the original FP32 values; reconvert "
+                "the original JAX checkpoint with --precision float32. "
+                f"Non-FP32 parameters include: {non_fp32_params[:3]}"
+            )
+        self.paligemma_with_expert.set_training_compute_dtype(dtype)
+        return self
+
     def gradient_checkpointing_enable(self):
         """Enable gradient checkpointing for memory optimization."""
         self.gradient_checkpointing_enabled = True
         self.paligemma_with_expert.paligemma.language_model.gradient_checkpointing = True
-        self.paligemma_with_expert.paligemma.vision_tower.gradient_checkpointing = True
+        self.paligemma_with_expert.paligemma.vision_tower.gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={"use_reentrant": False, "preserve_rng_state": False}
+        )
         self.paligemma_with_expert.gemma_expert.model.gradient_checkpointing = True
 
         logging.info("Enabled gradient checkpointing for PI0Pytorch model")
@@ -137,7 +157,7 @@ class PI0Pytorch(nn.Module):
         """Disable gradient checkpointing."""
         self.gradient_checkpointing_enabled = False
         self.paligemma_with_expert.paligemma.language_model.gradient_checkpointing = False
-        self.paligemma_with_expert.paligemma.vision_tower.gradient_checkpointing = False
+        self.paligemma_with_expert.paligemma.vision_tower.gradient_checkpointing_disable()
         self.paligemma_with_expert.gemma_expert.model.gradient_checkpointing = False
 
         logging.info("Disabled gradient checkpointing for PI0Pytorch model")
@@ -334,10 +354,10 @@ class PI0Pytorch(nn.Module):
 
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
         suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(state, x_t, time)
-        if (
-            self.paligemma_with_expert.paligemma.language_model.layers[0].self_attn.q_proj.weight.dtype
-            == torch.bfloat16
-        ):
+        training_compute_dtype = self.paligemma_with_expert.training_compute_dtype
+        q_proj_dtype = self.paligemma_with_expert.paligemma.language_model.layers[0].self_attn.q_proj.weight.dtype
+        compute_dtype = training_compute_dtype if self.training and training_compute_dtype is not None else q_proj_dtype
+        if compute_dtype == torch.bfloat16:
             suffix_embs = suffix_embs.to(dtype=torch.bfloat16)
             prefix_embs = prefix_embs.to(dtype=torch.bfloat16)
 

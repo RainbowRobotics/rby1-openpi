@@ -13,7 +13,7 @@ Single GPU:
 Multi-GPU (single node):
   torchrun --standalone --nnodes=1 --nproc_per_node=<num_gpus> scripts/train_pytorch.py <config_name> --exp_name <run_name>
   Example:
-  torchrun --standalone --nnodes=1 --nproc_per_node=2 scripts/train_pytorch.py pi0_aloha_sim --exp_name pytorch_ddp_test
+  torchrun --standalone --nnodes=1 --nproc_per_node=2 scripts/train_pytorch.py pi0_aloha_sim --exp_name pytorch_ddp_test --pytorch-weight-path <fp32_base_dir>
   torchrun --standalone --nnodes=1 --nproc_per_node=2 scripts/train_pytorch.py pi0_aloha_sim --exp_name pytorch_ddp_test --resume
 Multi-Node Training:
 	torchrun \
@@ -25,9 +25,11 @@ Multi-Node Training:
 
 import dataclasses
 import gc
+import json
 import logging
 import os
 import platform
+import random
 import shutil
 import time
 
@@ -45,6 +47,8 @@ import openpi.models_pytorch.pi0_pytorch
 import openpi.shared.normalize as _normalize
 import openpi.training.config as _config
 import openpi.training.data_loader as _data
+from openpi.training.ema import ExponentialMovingAverage
+import openpi.training.weight_loaders as _weight_loaders
 
 
 def init_logging():
@@ -98,10 +102,6 @@ def setup_ddp():
         backend = "nccl" if torch.cuda.is_available() else "gloo"
         torch.distributed.init_process_group(backend=backend, init_method="env://")
 
-        # Set up debugging environment variables for DDP issues
-        if os.environ.get("TORCH_DISTRIBUTED_DEBUG") is None:
-            os.environ["TORCH_DISTRIBUTED_DEBUG"] = "INFO"
-
     local_rank = int(os.environ.get("LOCAL_RANK", os.environ.get("RANK", "0")))
     device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
     if torch.cuda.is_available():
@@ -118,8 +118,102 @@ def cleanup_ddp():
 def set_seed(seed: int, local_rank: int):
     torch.manual_seed(seed + local_rank)
     np.random.seed(seed + local_rank)
+    random.seed(seed + local_rank)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed + local_rank)
+
+
+def prepare_checkpoint_directory(config, is_main):
+    """Let rank zero prepare the experiment and share any failure before training starts."""
+    distributed = dist.is_initialized() and dist.get_world_size() > 1
+    resuming = False
+    error = None
+    if is_main:
+        try:
+            directory = config.checkpoint_dir
+            if config.resume:
+                if not directory.is_dir():
+                    raise FileNotFoundError(f"Experiment checkpoint directory {directory} does not exist for resume")
+                latest_step = get_latest_checkpoint_step(directory)
+                if latest_step is None:
+                    raise FileNotFoundError(f"No valid checkpoints found in {directory} for resume")
+                resuming = True
+                logging.info(f"Resuming from {directory} at step {latest_step}")
+            else:
+                if directory.exists():
+                    if not config.overwrite:
+                        raise FileExistsError(
+                            f"Checkpoint directory {directory} already exists. Use --overwrite or --resume "
+                            "to indicate how to handle it."
+                        )
+                    shutil.rmtree(directory)
+                    logging.info(f"Overwriting checkpoint directory: {directory}")
+                # Reject another writer creating the experiment after the existence check.
+                directory.mkdir(parents=True, exist_ok=False)
+                logging.info(f"Created experiment checkpoint directory: {directory}")
+        except Exception as exc:
+            if not distributed:
+                raise
+            error = f"{type(exc).__name__}: {exc}"
+    if distributed:
+        result = [(resuming, error)]
+        dist.broadcast_object_list(result, src=0)
+        resuming, error = result[0]
+        if error is not None:
+            raise RuntimeError(f"Checkpoint directory preparation failed on rank zero: {error}")
+    return resuming
+
+
+def capture_rng_state():
+    """Capture this rank's training RNGs in a weights_only-compatible representation."""
+    generator, keys, position, has_gauss, cached_gaussian = np.random.get_state()
+    return {
+        "torch_cpu": torch.get_rng_state(),
+        "torch_cuda": torch.cuda.get_rng_state() if torch.cuda.is_available() else None,
+        "numpy": (generator, keys.tolist(), position, has_gauss, cached_gaussian),
+        "python": random.getstate(),
+    }
+
+
+def gather_rng_states():
+    local_state = capture_rng_state()
+    if not dist.is_initialized() or dist.get_world_size() == 1:
+        return [local_state]
+    states = [None] * dist.get_world_size()
+    dist.all_gather_object(states, local_state)
+    return states
+
+
+def restore_rng_state(checkpoint_dir, device):
+    """Restore this rank's RNGs; old checkpoints and topology changes remain resumable."""
+    path = checkpoint_dir / "rng.pt"
+    if not path.exists():
+        logging.warning("Checkpoint has no RNG state; resumed training will not reproduce uninterrupted training.")
+        return
+    saved = torch.load(path, map_location="cpu", weights_only=True)
+    if saved.get("version") != 1:
+        raise ValueError("Unsupported checkpoint RNG state version.")
+    states = saved["rank_states"]
+    world_size = dist.get_world_size() if dist.is_initialized() else 1
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    if len(states) != world_size:
+        logging.warning(
+            f"RNG checkpoint world size changed from {len(states)} to {world_size}; keeping the newly seeded RNGs. "
+            "Resumed training will not reproduce uninterrupted training."
+        )
+        return
+    state = states[rank]
+    torch.set_rng_state(state["torch_cpu"])
+    generator, keys, position, has_gauss, cached_gaussian = state["numpy"]
+    np.random.set_state((generator, np.asarray(keys, dtype=np.uint32), position, has_gauss, cached_gaussian))
+    random.setstate(state["python"])
+    device = torch.device(device)
+    if state["torch_cuda"] is not None and device.type == "cuda":
+        torch.cuda.set_rng_state(state["torch_cuda"], device=device)
+    elif (state["torch_cuda"] is not None) != (device.type == "cuda"):
+        logging.warning(
+            "RNG checkpoint device type changed; resumed training will not reproduce uninterrupted training."
+        )
 
 
 def build_datasets(config: _config.TrainConfig):
@@ -146,13 +240,73 @@ def get_model_parameters(model):
     )
 
 
-def save_checkpoint(model, optimizer, global_step, config, is_main, data_config):
+def validate_fp32_initial_weights(model_path):
+    """Reject already-rounded initialization when matching JAX FP32 training."""
+    with safetensors.safe_open(model_path, framework="pt", device="cpu") as checkpoint:
+        keys = checkpoint.keys()
+        rounded = [key for key in keys if checkpoint.get_slice(key).get_dtype() in ("BF16", "F16")]
+    if rounded:
+        raise ValueError(
+            f"Training initialization contains {len(rounded)} low-precision tensors. "
+            "Re-convert the original JAX base checkpoint with --precision float32; "
+            "casting an existing BF16 checkpoint to FP32 cannot recover its precision."
+        )
+
+
+def save_checkpoint(model, optimizer, global_step, config, is_main, data_config, ema=None):
+    """Collect EMA shards, then save on rank zero and propagate writer failures."""
+    should_save = (global_step > 0 and global_step % config.save_interval == 0) or global_step == config.num_train_steps
+    if not should_save:
+        return
+    distributed = dist.is_initialized() and dist.get_world_size() > 1
+    if not distributed and not is_main:
+        return
+    rng_states = gather_rng_states()
+    ema_state = ema.gather_state_dict() if ema is not None else None
+    error = None
+    try:
+        _save_checkpoint_on_main(
+            model,
+            optimizer,
+            global_step,
+            config,
+            is_main,
+            data_config,
+            ema=ema,
+            ema_state=ema_state,
+            rng_states=rng_states,
+        )
+    except Exception as exc:
+        if not distributed:
+            raise
+        error = f"{type(exc).__name__}: {exc}"
+    if distributed:
+        errors = [None] * dist.get_world_size()
+        dist.all_gather_object(errors, error)
+        if any(item is not None for item in errors):
+            raise RuntimeError(f"Checkpoint save failed across ranks: {errors}")
+
+
+class _StateDictSnapshot(torch.nn.Module):
+    """Let safetensors preserve tied-weight metadata without swapping live parameters."""
+
+    def __init__(self, state):
+        super().__init__()
+        self._checkpoint_state = state
+
+    def state_dict(self, *args, **kwargs):
+        return self._checkpoint_state.copy()
+
+
+def _save_checkpoint_on_main(
+    model, optimizer, global_step, config, is_main, data_config, *, rng_states, ema=None, ema_state=None
+):
     """Save a checkpoint with model state, optimizer state, and metadata."""
     if not is_main:
         return
 
     # Only save if it's time to save or if it's the final step
-    if (global_step % config.save_interval == 0 and global_step > 0) or global_step == config.num_train_steps - 1:
+    if (global_step % config.save_interval == 0 and global_step > 0) or global_step == config.num_train_steps:
         # Create temporary directory for atomic checkpoint saving
         final_ckpt_dir = config.checkpoint_dir / f"{global_step}"
         tmp_ckpt_dir = config.checkpoint_dir / f"tmp_{global_step}"
@@ -164,7 +318,14 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config)
 
         # Save model state using safetensors (handle shared tensors)
         model_to_save = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
-        safetensors.torch.save_model(model_to_save, tmp_ckpt_dir / "model.safetensors")
+        if ema is None:
+            safetensors.torch.save_model(model_to_save, tmp_ckpt_dir / "model.safetensors")
+        else:
+            safetensors.torch.save_model(model_to_save, tmp_ckpt_dir / "training_model.safetensors")
+            snapshot = _StateDictSnapshot(ema.model_state_dict(model_to_save, ema_state))
+            safetensors.torch.save_model(snapshot, tmp_ckpt_dir / "model.safetensors")
+            del snapshot
+            torch.save(ema_state, tmp_ckpt_dir / "ema.pt")
 
         # Save optimizer state using PyTorch format
         torch.save(optimizer.state_dict(), tmp_ckpt_dir / "optimizer.pt")
@@ -174,8 +335,24 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config)
             "global_step": global_step,
             "config": dataclasses.asdict(config),
             "timestamp": time.time(),
+            "inference_weights": "ema" if ema is not None else "raw",
+            "parameter_precision": "float32",
+            "compute_precision": config.pytorch_training_precision,
+            "ema_decay": ema.decay if ema is not None else None,
+            "ema_storage": "ddp_sharded" if ema is not None and ema.world_size > 1 else "unsharded",
         }
         torch.save(metadata, tmp_ckpt_dir / "metadata.pt")
+        torch.save({"version": 1, "rank_states": rng_states}, tmp_ckpt_dir / "rng.pt")
+
+        checkpoint_config = {
+            "action_dim": config.model.action_dim,
+            "action_horizon": config.model.action_horizon,
+            "paligemma_variant": config.model.paligemma_variant,
+            "action_expert_variant": config.model.action_expert_variant,
+            "precision": "float32",
+        }
+        with (tmp_ckpt_dir / "config.json").open("w") as file:
+            json.dump(checkpoint_config, file, indent=2)
 
         # save norm stats
         norm_stats = data_config.norm_stats
@@ -187,6 +364,21 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config)
             shutil.rmtree(final_ckpt_dir)
         tmp_ckpt_dir.rename(final_ckpt_dir)
 
+        # Prune only after the new checkpoint is complete; preserve periodic snapshots.
+        checkpoints = sorted(
+            (
+                path
+                for path in config.checkpoint_dir.iterdir()
+                if path.name.isdigit() and not path.is_symlink() and path.is_dir()
+            ),
+            key=lambda path: int(path.name),
+        )
+        for checkpoint in checkpoints[:-4]:
+            if config.keep_period is not None and int(checkpoint.name) % config.keep_period == 0:
+                continue
+            shutil.rmtree(checkpoint)
+            logging.info(f"Removed old checkpoint: {checkpoint}")
+
         logging.info(f"Saved checkpoint at step {global_step} -> {final_ckpt_dir}")
 
         # Log checkpoint to wandb
@@ -194,7 +386,19 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config)
             wandb.log({"checkpoint_step": global_step}, step=global_step)
 
 
-def load_checkpoint(model, optimizer, checkpoint_dir, device):
+def wrap_ddp(model, device):
+    # Static-graph DDP defers bucket views until the first backward completes.
+    # On resume, resident Adam/EMA state leaves too little room for separate grads.
+    return torch.nn.parallel.DistributedDataParallel(
+        model,
+        device_ids=[device.index] if device.type == "cuda" else None,
+        find_unused_parameters=True,
+        gradient_as_bucket_view=True,
+        static_graph=False,
+    )
+
+
+def load_checkpoint(model, optimizer, checkpoint_dir, device, ema=None, *, expected_ema_decay=None):
     """Load the latest checkpoint and return the global step."""
     checkpoint_steps = [
         int(d.name)
@@ -215,9 +419,20 @@ def load_checkpoint(model, optimizer, checkpoint_dir, device):
         log_memory_usage(device, latest_step, "before_loading_checkpoint")
 
     try:
+        metadata = torch.load(ckpt_dir / "metadata.pt", map_location="cpu", weights_only=False)
+        has_ema = metadata.get("inference_weights", "raw") == "ema"
+        expected_ema_decay = ema.decay if ema is not None else expected_ema_decay
+        if expected_ema_decay is not None:
+            if not has_ema:
+                raise ValueError(
+                    "Checkpoint has no EMA history. Resume with --ema-decay None to continue the legacy run, "
+                    "or start a new experiment with FP32 base weights and EMA enabled."
+                )
+            if metadata.get("ema_decay") != expected_ema_decay:
+                raise ValueError("EMA decay changed on resume.")
         # Load model state with error handling
         logging.info("Loading model state...")
-        safetensors_path = ckpt_dir / "model.safetensors"
+        safetensors_path = ckpt_dir / ("training_model.safetensors" if has_ema else "model.safetensors")
 
         if safetensors_path.exists():
             model_to_load = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
@@ -246,15 +461,20 @@ def load_checkpoint(model, optimizer, checkpoint_dir, device):
         gc.collect()
         log_memory_usage(device, latest_step, "after_loading_optimizer")
 
-        # Load metadata
-        logging.info("Loading metadata...")
-        metadata = torch.load(ckpt_dir / "metadata.pt", map_location=device, weights_only=False)
         global_step = metadata.get("global_step", latest_step)
+        if ema is not None:
+            # Every rank reads only its shard's pages instead of materializing N full CPU copies.
+            ema_state = torch.load(ckpt_dir / "ema.pt", map_location="cpu", weights_only=True, mmap=True)
+            ema.load_state_dict(ema_state)
+            del ema_state
+            if ema.num_updates != global_step:
+                raise ValueError("EMA update count does not match the checkpoint step.")
         del metadata
         torch.cuda.empty_cache()
         gc.collect()
         log_memory_usage(device, latest_step, "after_loading_metadata")
 
+        restore_rng_state(ckpt_dir, device)
         logging.info(f"Successfully loaded all checkpoint components from step {latest_step}")
         return global_step
 
@@ -307,40 +527,30 @@ def log_memory_usage(device, step, phase="unknown"):
 
 
 def train_loop(config: _config.TrainConfig):
+    # JAX only prepares host data here; on GPU every rank would open a CUDA context on every device.
+    jax.config.update("jax_platforms", "cpu")
+    if config.batch_size <= 0 or config.save_interval <= 0 or config.num_train_steps <= 0:
+        raise ValueError("batch_size, save_interval and num_train_steps must be positive.")
+    # Validate before starting DDP workers or loading the dataset.
+    if (
+        not config.resume
+        and config.pytorch_weight_path is None
+        and not isinstance(config.weight_loader, _weight_loaders.NoOpWeightLoader)
+    ):
+        raise ValueError(
+            "This pretrained configuration requires --pytorch-weight-path pointing to an FP32 conversion. "
+            "The JAX weight_loader is not used by the native PyTorch trainer."
+        )
+    if config.pytorch_weight_path is not None and not config.resume:
+        validate_fp32_initial_weights(os.path.join(config.pytorch_weight_path, "model.safetensors"))
     use_ddp, local_rank, device = setup_ddp()
     is_main = (not use_ddp) or (dist.get_rank() == 0)
+    # Check before --overwrite can delete an existing experiment.
+    world_size = dist.get_world_size() if use_ddp else 1
+    if config.batch_size % world_size:
+        raise ValueError(f"Global batch size {config.batch_size} must be divisible by world size {world_size}.")
+    resuming = prepare_checkpoint_directory(config, is_main)
     set_seed(config.seed, local_rank)
-
-    # Initialize checkpoint directory and wandb
-    resuming = False
-    if config.resume:
-        # Find checkpoint directory based on experiment name
-        exp_checkpoint_dir = config.checkpoint_dir
-        if exp_checkpoint_dir.exists():
-            # Use validation to find the latest working checkpoint
-            latest_step = get_latest_checkpoint_step(exp_checkpoint_dir)
-            if latest_step is not None:
-                resuming = True
-                logging.info(
-                    f"Resuming from experiment checkpoint directory: {exp_checkpoint_dir} at step {latest_step}"
-                )
-            else:
-                raise FileNotFoundError(f"No valid checkpoints found in {exp_checkpoint_dir} for resume")
-        else:
-            raise FileNotFoundError(f"Experiment checkpoint directory {exp_checkpoint_dir} does not exist for resume")
-    elif config.overwrite and config.checkpoint_dir.exists():
-        shutil.rmtree(config.checkpoint_dir)
-        logging.info(f"Overwriting checkpoint directory: {config.checkpoint_dir}")
-
-    # Create checkpoint directory with experiment name
-    if not resuming:
-        # For new runs, create experiment-specific checkpoint directory
-        exp_checkpoint_dir = config.checkpoint_dir
-        exp_checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        logging.info(f"Created experiment checkpoint directory: {exp_checkpoint_dir}")
-    else:
-        # For resume, checkpoint_dir is already set to the experiment directory
-        logging.info(f"Using existing experiment checkpoint directory: {config.checkpoint_dir}")
 
     # Initialize wandb (only on main process)
     if is_main:
@@ -349,7 +559,6 @@ def train_loop(config: _config.TrainConfig):
     # Build data loader using the unified data loader
     # Calculate effective batch size per GPU for DDP
     # For N GPUs, each GPU should get batch_size/N samples, so total across all GPUs is batch_size
-    world_size = torch.distributed.get_world_size() if use_ddp else 1
     effective_batch_size = config.batch_size // world_size
     logging.info(
         f"Using batch size per GPU: {effective_batch_size} (total batch size across {world_size} GPUs: {config.batch_size})"
@@ -393,7 +602,7 @@ def train_loop(config: _config.TrainConfig):
     if not isinstance(config.model, openpi.models.pi0_config.Pi0Config):
         # Convert dataclass to Pi0Config if needed
         model_cfg = openpi.models.pi0_config.Pi0Config(
-            dtype=config.pytorch_training_precision,
+            dtype="float32",
             action_dim=config.model.action_dim,
             action_horizon=config.model.action_horizon,
             max_token_len=config.model.max_token_len,
@@ -402,11 +611,10 @@ def train_loop(config: _config.TrainConfig):
             pi05=getattr(config.model, "pi05", False),
         )
     else:
-        model_cfg = config.model
-        # Update dtype to match pytorch_training_precision
-        object.__setattr__(model_cfg, "dtype", config.pytorch_training_precision)
+        model_cfg = dataclasses.replace(config.model, dtype="float32")
 
     model = openpi.models_pytorch.pi0_pytorch.PI0Pytorch(model_cfg).to(device)
+    model.set_training_compute_dtype(config.pytorch_training_precision)
 
     if hasattr(model, "gradient_checkpointing_enable"):
         enable_gradient_checkpointing = True
@@ -425,21 +633,13 @@ def train_loop(config: _config.TrainConfig):
         torch.backends.cudnn.benchmark = True
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
-        # Set memory allocation configuration
-        os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:128,expandable_segments:True"
         logging.info("Enabled memory optimizations for 8+ GPU training")
 
     if use_ddp:
-        model = torch.nn.parallel.DistributedDataParallel(
-            model,
-            device_ids=[device.index] if device.type == "cuda" else None,
-            find_unused_parameters=True,  # Disable for memory efficiency
-            gradient_as_bucket_view=True,  # Enable for memory efficiency
-            static_graph=world_size >= 8,  # Enable for 8+ GPUs
-        )
+        model = wrap_ddp(model, device)
 
     # Load weights from weight_loader if specified (for fine-tuning)
-    if config.pytorch_weight_path is not None:
+    if config.pytorch_weight_path is not None and not resuming:
         logging.info(f"Loading weights from: {config.pytorch_weight_path}")
 
         model_path = os.path.join(config.pytorch_weight_path, "model.safetensors")
@@ -463,11 +663,45 @@ def train_loop(config: _config.TrainConfig):
         weight_decay=config.optimizer.weight_decay,
     )
 
+    model_without_ddp = model.module if use_ddp else model
+    # Each synchronized DDP replica updates a disjoint FP32 slice of the EMA.
+    ema = (
+        ExponentialMovingAverage(
+            model_without_ddp, config.ema_decay, rank=dist.get_rank() if use_ddp else 0, world_size=world_size
+        )
+        if config.ema_decay is not None
+        else None
+    )
+    if ema is not None:
+        logging.info(
+            "EMA storage: rank=%d/%d, local=%.3f GiB, total=%.3f GiB; checkpoints gathered on CPU",
+            ema.rank,
+            ema.world_size,
+            sum(value.numel() * value.element_size() for value in ema.shadow.values()) / 2**30,
+            ema.total_numel * 4 / 2**30,
+        )
+
     # Load checkpoint if resuming
     global_step = 0
     if resuming:
-        global_step = load_checkpoint(model, optim, config.checkpoint_dir, device)
+        restore_error = None
+        try:
+            global_step = load_checkpoint(
+                model, optim, config.checkpoint_dir, device, ema=ema, expected_ema_decay=config.ema_decay
+            )
+        except Exception as exc:
+            if not use_ddp:
+                raise
+            restore_error = f"{type(exc).__name__}: {exc}"
+        if use_ddp:
+            # A restore failure on any rank must not leave peers entering backward.
+            errors = [None] * world_size
+            dist.all_gather_object(errors, restore_error)
+            if any(error is not None for error in errors):
+                raise RuntimeError(f"Checkpoint restore failed across ranks: {errors}")
         logging.info(f"Resumed training from step {global_step}")
+        # Continue the sampler order where the checkpointed run stopped instead of replaying epoch 0.
+        loader.skip_batches(global_step)
 
     def lr_schedule(step: int):
         if step < warmup_steps:
@@ -496,8 +730,10 @@ def train_loop(config: _config.TrainConfig):
         logging.info(
             f"Optimizer: {type(config.optimizer).__name__}, weight_decay={config.optimizer.weight_decay}, clip_norm={config.optimizer.clip_gradient_norm}"
         )
-        logging.info("EMA is not supported for PyTorch training")
-        logging.info(f"Training precision: {model_cfg.dtype}")
+        logging.info("EMA decay: %s (inference checkpoints use EMA when enabled)", config.ema_decay)
+        logging.info(
+            "Training parameter/optimizer precision: float32; compute precision: %s", config.pytorch_training_precision
+        )
 
     # Training loop - iterate until we reach num_train_steps
     pbar = (
@@ -507,10 +743,6 @@ def train_loop(config: _config.TrainConfig):
     )
 
     while global_step < config.num_train_steps:
-        # Set epoch for distributed training
-        if use_ddp and hasattr(loader, "set_epoch"):
-            loader.set_epoch(global_step // len(loader))
-
         for observation, actions in loader:
             # Check if we've reached the target number of steps
             if global_step >= config.num_train_steps:
@@ -547,6 +779,8 @@ def train_loop(config: _config.TrainConfig):
 
             # Optimizer step
             optim.step()
+            if ema is not None:
+                ema.update(model_without_ddp)
             optim.zero_grad(set_to_none=True)
 
             # Clear gradients more aggressively
@@ -602,7 +836,7 @@ def train_loop(config: _config.TrainConfig):
 
             global_step += 1
             # Save checkpoint using the new mechanism
-            save_checkpoint(model, optim, global_step, config, is_main, data_config)
+            save_checkpoint(model, optim, global_step, config, is_main, data_config, ema=ema)
 
             # Update progress bar
             if pbar is not None:
@@ -622,7 +856,20 @@ def train_loop(config: _config.TrainConfig):
     cleanup_ddp()
 
 
+def set_process_environment() -> None:
+    """Environment defaults that must be in place before the first CUDA allocation and before NCCL starts.
+
+    The CUDA caching allocator reads PYTORCH_CUDA_ALLOC_CONF once, at its first allocation; without
+    expandable segments, fragmentation causes OOMs well below the batch size that otherwise fits.
+    Writing the environment after init_process_group races the NCCL heartbeat thread's getenv (SIGSEGV),
+    so nothing may set environment variables once DDP is up. Values given by the caller win.
+    """
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    os.environ.setdefault("TORCH_DISTRIBUTED_DEBUG", "INFO")
+
+
 def main():
+    set_process_environment()
     init_logging()
     config = _config.cli()
     train_loop(config)

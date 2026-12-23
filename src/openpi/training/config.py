@@ -536,7 +536,7 @@ class TrainConfig:
     # Optional path to a PyTorch checkpoint to load weights from.
     pytorch_weight_path: str | None = None
 
-    # Precision for PyTorch training.
+    # PyTorch compute precision; training parameters, AdamW moments and EMA always stay FP32.
     pytorch_training_precision: Literal["bfloat16", "float32"] = "bfloat16"
 
     lr_schedule: _optimizer.LRScheduleConfig = dataclasses.field(default_factory=_optimizer.CosineDecaySchedule)
@@ -625,6 +625,8 @@ _CONFIGS = [
             use_delta_joint_actions=True,
         ),
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        # PyTorch training only (scripts/train_pytorch.py): pi05_base converted with --precision float32.
+        # pytorch_weight_path="/path/to/pi05_base_pytorch_fp32",
         batch_size=32,
         num_train_steps=50_000,
         log_interval=100,

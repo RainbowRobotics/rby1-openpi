@@ -58,6 +58,69 @@ class PaliGemmaWithExpertModel(nn.Module):
         self.gemma_expert.model.embed_tokens = None
 
         self.to_bfloat16_for_selected_params(precision)
+        self._training_compute_dtype = None
+
+    def set_training_compute_dtype(self, dtype: Literal["bfloat16", "float32"]):
+        """Set transformer/vision compute precision without changing parameter storage."""
+        compute_dtypes = {"bfloat16": torch.bfloat16, "float32": torch.float32}
+        if dtype not in compute_dtypes:
+            raise ValueError(f"Invalid training compute dtype: {dtype}")
+
+        non_fp32_params = [
+            name
+            for name, param in self.named_parameters()
+            if param.requires_grad and param.is_floating_point() and param.dtype != torch.float32
+        ]
+        if non_fp32_params:
+            raise ValueError(
+                "Training compute dtype requires FP32 trainable parameters; construct and load the model with "
+                "dtype='float32' first. BF16/F16 checkpoints cannot recover the original FP32 values; reconvert "
+                "the original JAX checkpoint with --precision float32. "
+                f"Non-FP32 parameters include: {non_fp32_params[:3]}"
+            )
+
+        vision_tower = getattr(self.paligemma, "vision_tower", None)
+        if vision_tower is not None:
+            vision_model = vision_tower.vision_model
+            if not hasattr(vision_model, "_openpi_training_compute_dtype"):
+                raise RuntimeError(
+                    "The installed SigLIP replacement lacks FP32 training support. "
+                    "Apply this repository's transformers_replace files to the active transformers installation."
+                )
+            vision_model._openpi_training_compute_dtype = compute_dtypes[dtype]  # noqa: SLF001
+        self._training_compute_dtype = compute_dtypes[dtype]
+        return self
+
+    def _training_autocast(self, device: torch.device):
+        return torch.autocast(
+            device_type=device.type,
+            dtype=torch.bfloat16,
+            enabled=self._training_autocast_enabled,
+        )
+
+    @property
+    def _training_autocast_enabled(self):
+        return self.training and self._training_compute_dtype == torch.bfloat16
+
+    @property
+    def training_compute_dtype(self):
+        return self._training_compute_dtype
+
+    def _cast_training_activation(self, tensor: torch.Tensor):
+        if not self.training or self._training_compute_dtype is None:
+            return tensor
+        return tensor.to(dtype=self._training_compute_dtype)
+
+    def _apply_norm_float32(self, norm, hidden_states, cond):
+        if not self.training or self._training_compute_dtype is None:
+            return norm(hidden_states, cond=cond)
+
+        with torch.autocast(device_type=hidden_states.device.type, enabled=False):
+            normed, gate = norm(
+                hidden_states.to(dtype=torch.float32),
+                cond=None if cond is None else cond.to(dtype=torch.float32),
+            )
+        return self._cast_training_activation(normed), gate
 
     def to_bfloat16_for_selected_params(self, precision: Literal["bfloat16", "float32"] = "bfloat16"):
         if precision == "bfloat16":
@@ -82,7 +145,8 @@ class PaliGemmaWithExpertModel(nn.Module):
                 param.data = param.data.to(dtype=torch.float32)
 
     def embed_image(self, image: torch.Tensor):
-        return self.paligemma.model.get_image_features(image)
+        with self._training_autocast(image.device):
+            return self.paligemma.model.get_image_features(image)
 
     def embed_language_tokens(self, tokens: torch.Tensor):
         return self.paligemma.language_model.embed_tokens(tokens)
@@ -99,32 +163,35 @@ class PaliGemmaWithExpertModel(nn.Module):
         if adarms_cond is None:
             adarms_cond = [None, None]
         if inputs_embeds[1] is None:
-            prefix_output = self.paligemma.language_model.forward(
-                inputs_embeds=inputs_embeds[0],
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                past_key_values=past_key_values,
-                use_cache=use_cache,
-                adarms_cond=adarms_cond[0] if adarms_cond is not None else None,
-            )
+            with self._training_autocast(inputs_embeds[0].device):
+                prefix_output = self.paligemma.language_model.forward(
+                    inputs_embeds=inputs_embeds[0],
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    past_key_values=past_key_values,
+                    use_cache=use_cache,
+                    adarms_cond=adarms_cond[0] if adarms_cond is not None else None,
+                )
             prefix_past_key_values = prefix_output.past_key_values
             prefix_output = prefix_output.last_hidden_state
             suffix_output = None
         elif inputs_embeds[0] is None:
-            suffix_output = self.gemma_expert.model.forward(
-                inputs_embeds=inputs_embeds[1],
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                past_key_values=past_key_values,
-                use_cache=use_cache,
-                adarms_cond=adarms_cond[1] if adarms_cond is not None else None,
-            )
+            with self._training_autocast(inputs_embeds[1].device):
+                suffix_output = self.gemma_expert.model.forward(
+                    inputs_embeds=inputs_embeds[1],
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    past_key_values=past_key_values,
+                    use_cache=use_cache,
+                    adarms_cond=adarms_cond[1] if adarms_cond is not None else None,
+                )
             suffix_output = suffix_output.last_hidden_state
             prefix_output = None
             prefix_past_key_values = None
         else:
             models = [self.paligemma.language_model, self.gemma_expert.model]
             num_layers = self.paligemma.config.text_config.num_hidden_layers
+            inputs_embeds = [self._cast_training_activation(hidden_states) for hidden_states in inputs_embeds]
 
             # Check if gradient checkpointing is enabled for any of the models
             use_gradient_checkpointing = (
@@ -154,7 +221,7 @@ class PaliGemmaWithExpertModel(nn.Module):
                 self._debug_gc_printed = True
 
             # Define the complete layer computation function for gradient checkpointing
-            def compute_layer_complete(layer_idx, inputs_embeds, attention_mask, position_ids, adarms_cond):
+            def compute_layer_complete_impl(layer_idx, inputs_embeds, attention_mask, position_ids, adarms_cond):
                 models = [self.paligemma.language_model, self.gemma_expert.model]
 
                 query_states = []
@@ -163,14 +230,16 @@ class PaliGemmaWithExpertModel(nn.Module):
                 gates = []
                 for i, hidden_states in enumerate(inputs_embeds):
                     layer = models[i].layers[layer_idx]
-                    hidden_states, gate = layer.input_layernorm(hidden_states, cond=adarms_cond[i])  # noqa: PLW2901
+                    normed_hidden_states, gate = self._apply_norm_float32(
+                        layer.input_layernorm, hidden_states, adarms_cond[i]
+                    )
                     gates.append(gate)
 
-                    input_shape = hidden_states.shape[:-1]
+                    input_shape = normed_hidden_states.shape[:-1]
                     hidden_shape = (*input_shape, -1, layer.self_attn.head_dim)
-                    query_state = layer.self_attn.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
-                    key_state = layer.self_attn.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
-                    value_state = layer.self_attn.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+                    query_state = layer.self_attn.q_proj(normed_hidden_states).view(hidden_shape).transpose(1, 2)
+                    key_state = layer.self_attn.k_proj(normed_hidden_states).view(hidden_shape).transpose(1, 2)
+                    value_state = layer.self_attn.v_proj(normed_hidden_states).view(hidden_shape).transpose(1, 2)
 
                     query_states.append(query_state)
                     key_states.append(key_state)
@@ -216,25 +285,29 @@ class PaliGemmaWithExpertModel(nn.Module):
                     layer = models[i].layers[layer_idx]
                     end_pos = start_pos + hidden_states.shape[1]
 
-                    if att_output.dtype != layer.self_attn.o_proj.weight.dtype:
-                        att_output = att_output.to(layer.self_attn.o_proj.weight.dtype)
+                    if not self._training_autocast_enabled and att_output.dtype != layer.self_attn.o_proj.weight.dtype:
+                        att_output = att_output.to(dtype=layer.self_attn.o_proj.weight.dtype)
                     out_emb = layer.self_attn.o_proj(att_output[:, start_pos:end_pos])
 
                     # first residual
                     out_emb = modeling_gemma._gated_residual(hidden_states, out_emb, gates[i])  # noqa: SLF001
+                    out_emb = self._cast_training_activation(out_emb)
                     after_first_residual = out_emb.clone()
-                    out_emb, gate = layer.post_attention_layernorm(out_emb, cond=adarms_cond[i])
-                    # Convert to bfloat16 if the next layer (mlp) uses bfloat16
-                    if layer.mlp.up_proj.weight.dtype == torch.bfloat16:
-                        out_emb = out_emb.to(dtype=torch.bfloat16)
+                    out_emb, gate = self._apply_norm_float32(layer.post_attention_layernorm, out_emb, adarms_cond[i])
 
                     out_emb = layer.mlp(out_emb)
                     # second residual
                     out_emb = modeling_gemma._gated_residual(after_first_residual, out_emb, gate)  # noqa: SLF001
-                    outputs_embeds.append(out_emb)
+                    outputs_embeds.append(self._cast_training_activation(out_emb))
                     start_pos = end_pos
 
                 return outputs_embeds
+
+            def compute_layer_complete(layer_idx, inputs_embeds, attention_mask, position_ids, adarms_cond):
+                with self._training_autocast(inputs_embeds[0].device):
+                    return compute_layer_complete_impl(
+                        layer_idx, inputs_embeds, attention_mask, position_ids, adarms_cond
+                    )
 
             # Process all layers with gradient checkpointing if enabled
             for layer_idx in range(num_layers):
@@ -258,12 +331,16 @@ class PaliGemmaWithExpertModel(nn.Module):
 
             # final norm
             # Define final norm computation function for gradient checkpointing
-            def compute_final_norms(inputs_embeds, adarms_cond):
+            def compute_final_norms_impl(inputs_embeds, adarms_cond):
                 outputs_embeds = []
                 for i, hidden_states in enumerate(inputs_embeds):
-                    out_emb, _ = models[i].norm(hidden_states, cond=adarms_cond[i])
+                    out_emb, _ = self._apply_norm_float32(models[i].norm, hidden_states, adarms_cond[i])
                     outputs_embeds.append(out_emb)
                 return outputs_embeds
+
+            def compute_final_norms(inputs_embeds, adarms_cond):
+                with self._training_autocast(inputs_embeds[0].device):
+                    return compute_final_norms_impl(inputs_embeds, adarms_cond)
 
             # Apply gradient checkpointing to final norm if enabled
             if use_gradient_checkpointing:
